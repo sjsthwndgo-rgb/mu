@@ -1,0 +1,629 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { 
+    getFirestore, collection, query, onSnapshot, 
+    addDoc, serverTimestamp
+} from 'firebase/firestore';
+import { BookOpen, User, Send, Heart, Loader2, Smile, X, Book } from 'lucide-react';
+
+// === Configuration & Initialization ===
+
+// Firebase 초기화 및 설정
+const initializeFirebase = () => {
+    // Canvas 환경 변수 사용
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const auth = getAuth(app);
+    
+    if (typeof __initial_auth_token !== 'undefined') {
+        signInWithCustomToken(auth, __initial_auth_token)
+            .catch(error => console.error("Custom token sign-in failed:", error));
+    } else {
+        signInAnonymously(auth)
+            .catch(error => console.error("Anonymous sign-in failed:", error));
+    }
+
+    return { db, auth };
+};
+
+// LLM API 설정
+const LLM_MODEL = 'gemini-2.5-flash-preview-09-2025';
+const apiKey = ""; 
+
+// Firestore collection paths
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const REVIEWS_COLLECTION = `artifacts/${appId}/public/data/bookReviews`;
+
+// 몽글몽글 디자인을 위한 색상 팔레트
+const COLORS = {
+    bgCream: '#FDF8F0',          // 전체 배경: 크림색
+    primaryText: '#5F4B61',      // 주 텍스트: 어두운 뮤트 모브
+    accentRose: '#C69DAA',       // 주 액센트/버튼: 더스티 로즈
+    lightPink: '#E4C7D2',        // 밝은 핑크/호버 배경
+    softOrange: '#FFC8A2',       // 사용자 추천 강조
+    darkOrange: '#FF9E4A',
+};
+
+// 20가지 감정 목록 (Mood list) - 이모티콘 추가됨
+const MOODS = [
+    "😄 기쁨 (Joy)", "✨ 설렘 (Excitement)", "😌 평온 (Serenity)",
+    "❤️ 사랑 (Love)", "💪 활기 (Vigor)", "🌈 희망 (Hope)",
+    "😴 지루함 (Boredom)", "😤 짜증 (Annoyance)", "😢 슬픔 (Sadness)",
+    "😡 분노 (Anger)", "😟 불안 (Anxiety)", "😔 외로움 (Loneliness)",
+    "☕ 피로 (Tiredness)", "🌧️ 우울 (Depression)", "😩 좌절 (Frustration)",
+    "🦁 용기 (Courage)", "🧐 호기심 (Curiosity)", "😎 자신감 (Confidence)",
+    "🥺 감동 (Awe)", "💭 그리움 (Longing)"
+];
+
+// 유틸리티: 사용자의 익명 이름 생성
+const generateAnonName = (uid) => `User-${uid.slice(0, 4)}`;
+
+// 책 표지 URL 생성 유틸리티 (상세 모달용)
+const generateBookCoverUrl = (title, author) => {
+    const text = encodeURIComponent(`${title} / ${author.split(' ')[0]}`);
+    // 몽글몽글 디자인에 맞춘 색상 (accentRose 배경)
+    return `https://placehold.co/120x180/${COLORS.accentRose.slice(1)}/FFFFFF?text=${text}`;
+};
+
+
+// === Sub Components (Modals) ===
+
+// 3. 상세 정보 및 리뷰 모달
+const BookDetailModal = ({ book, reviews, userName, onClose, handleSubmitReview, isAuthReady, userId }) => {
+    const [reviewText, setReviewText] = useState('');
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    
+    const handleReviewSubmit = async () => {
+        if (reviewText.trim().length < 5) return; 
+
+        setIsSubmitting(true);
+        await handleSubmitReview(reviewText);
+        setReviewText('');
+        setIsSubmitting(false);
+    };
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-gray-900 bg-opacity-50 backdrop-blur-sm">
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 sm:p-8">
+                
+                {/* 모달 헤더 */}
+                <div className="flex justify-between items-start mb-6 border-b pb-4 border-gray-100">
+                    <h2 className="text-3xl font-extrabold" style={{ color: COLORS.primaryText }}>{book.title}</h2>
+                    <button 
+                        onClick={onClose} 
+                        className="text-gray-400 hover:text-gray-600 transition duration-150 p-2 rounded-full hover:bg-gray-100"
+                    >
+                        <X className="w-6 h-6" />
+                    </button>
+                </div>
+
+                {/* 책 소개 및 표지 */}
+                <div className="flex flex-col sm:flex-row gap-6 mb-8 p-4 rounded-xl shadow-inner" style={{ backgroundColor: COLORS.lightPink }}>
+                    {/* 상세 모달에서는 표지 이미지를 유지하여 시각적 정보를 제공 */}
+                    <div className="flex-shrink-0 w-36 h-52 mx-auto sm:mx-0">
+                        {book.type !== 'user-input-placeholder' && (
+                            <img 
+                                src={book.imageUrl || generateBookCoverUrl(book.title, book.author)} 
+                                alt={`${book.title} 표지`} 
+                                className="w-full h-full object-cover rounded-xl shadow-lg border-4 border-white"
+                            />
+                        )}
+                    </div>
+                    <div>
+                        <p className="text-sm font-semibold mb-1" style={{ color: COLORS.primaryText }}>저자</p>
+                        <p className="text-xl font-bold mb-4 text-gray-800">{book.author}</p>
+                        <p className="text-sm font-semibold mb-2" style={{ color: COLORS.primaryText }}>간단 소개</p>
+                        <p className="text-gray-700 leading-relaxed whitespace-pre-wrap">{book.description}</p>
+                        <div className="mt-4 text-xs text-right text-gray-500">
+                            {book.type === 'gemini' ? 'AI 큐레이션' : '이용자 추천'}
+                        </div>
+                    </div>
+                </div>
+
+                {/* 리뷰 섹션 */}
+                <h3 className="text-2xl font-bold text-gray-800 mb-4 flex items-center">
+                    <BookOpen className="w-5 h-5 mr-2" style={{ color: COLORS.accentRose }} /> 리뷰
+                </h3>
+
+                {/* 리뷰 작성 폼 */}
+                <div className="mb-6 p-4 border border-gray-100 rounded-xl bg-gray-50 shadow-sm">
+                    <p className="text-sm font-semibold text-gray-700 mb-2 flex items-center">
+                        <User className="w-4 h-4 mr-1" style={{ color: COLORS.primaryText }} /> 나도 한마디 ({userName})
+                    </p>
+                    <textarea
+                        className="w-full p-3 border border-gray-200 rounded-xl focus:ring-2 resize-none transition duration-150"
+                        style={{ focusRing: COLORS.accentRose }}
+                        rows="3"
+                        placeholder="이 책에 대한 당신의 몽글몽글한 감동을 공유해주세요..."
+                        value={reviewText}
+                        onChange={(e) => setReviewText(e.target.value)}
+                        disabled={isSubmitting || !isAuthReady}
+                    />
+                    <button
+                        onClick={handleReviewSubmit}
+                        disabled={isSubmitting || reviewText.trim().length < 5 || !isAuthReady}
+                        className="mt-2 w-full sm:w-auto px-6 py-2 text-white font-semibold rounded-xl transition duration-200 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center shadow-md hover:shadow-lg"
+                        style={{ backgroundColor: COLORS.accentRose, hover: { backgroundColor: COLORS.primaryText } }}
+                    >
+                        {isSubmitting ? <Loader2 className="w-5 h-5 mr-2 animate-spin" /> : <Send className="w-4 h-4 mr-1" />}
+                        리뷰 제출
+                    </button>
+                </div>
+
+                {/* 리뷰 목록 */}
+                <div className="space-y-4 max-h-[300px] overflow-y-auto pr-2">
+                    {reviews.length === 0 ? (
+                        <p className="text-gray-500 text-center py-4">아직 작성된 리뷰가 없어요. 첫 리뷰를 남겨보세요!</p>
+                    ) : (
+                        reviews.map((review) => (
+                            <div key={review.id} className="p-4 bg-gray-50 border border-gray-100 rounded-xl shadow-sm">
+                                <div className="flex justify-between items-center mb-2">
+                                    <p className="font-bold flex items-center" style={{ color: COLORS.accentRose }}>
+                                        <User className="w-4 h-4 mr-1" /> {review.userName}
+                                    </p>
+                                    <span className="text-xs text-gray-400">
+                                        {review.timestamp ? new Date(review.timestamp).toLocaleDateString('ko-KR') : '방금 전'}
+                                    </span>
+                                </div>
+                                <p className="text-gray-700 text-sm leading-relaxed">{review.reviewText}</p>
+                            </div>
+                        ))
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+
+// 4. 추천 도서 목록 모달 (클릭 시 등장)
+const RecommendationModal = ({ 
+    mood, 
+    recommendations, 
+    isLoading, 
+    error, 
+    onClose, 
+    onSelectBook,
+    onUserBookSubmit,
+    isUserSubmitting,
+    userBookInput,
+    setUserBookInput,
+    isAuthReady
+}) => {
+    
+    // 감정 문자열에서 이모지 + 한글 단어만 추출 (예: "😄 기쁨 (Joy)" -> "😄 기쁨")
+    const moodDisplay = mood.split(' (')[0];
+
+    // UI: 사용자 추천 카드
+    const UserSubmissionCard = () => {
+        return (
+            <div 
+                className="p-5 rounded-3xl shadow-xl transition duration-300 flex flex-col justify-between h-64 hover:shadow-2xl cursor-default"
+                style={{ backgroundColor: COLORS.softOrange }}
+            >
+                <div className="flex flex-col items-center text-center">
+                    <Heart className="w-8 h-8 text-white mb-3 animate-pulse" />
+                    <h3 className="text-xl font-bold text-white mb-1">나만의 책 추천</h3>
+                    <p className="text-sm text-white/90 mb-4">특별한 책을 공유해 주세요.</p>
+                </div>
+                
+                <form onSubmit={(e) => { e.preventDefault(); onUserBookSubmit(); }} className="space-y-3">
+                    <input
+                        type="text"
+                        placeholder="책 제목"
+                        value={userBookInput.title}
+                        onChange={(e) => setUserBookInput(prev => ({ ...prev, title: e.target.value }))}
+                        className="w-full p-3 border border-white/50 rounded-xl focus:ring-2 focus:ring-white text-gray-800"
+                        disabled={isUserSubmitting || !isAuthReady}
+                    />
+                    <input
+                        type="text"
+                        placeholder="저자"
+                        value={userBookInput.author}
+                        onChange={(e) => setUserBookInput(prev => ({ ...prev, author: e.target.value }))}
+                        className="w-full p-3 border border-white/50 rounded-xl focus:ring-2 focus:ring-white text-gray-800"
+                        disabled={isUserSubmitting || !isAuthReady}
+                    />
+                    <button
+                        type="submit"
+                        disabled={isUserSubmitting || !userBookInput.title.trim() || !userBookInput.author.trim() || !isAuthReady}
+                        className="w-full py-2 bg-white text-gray-700 font-bold rounded-xl hover:bg-gray-100 transition duration-200 disabled:opacity-50 flex items-center justify-center shadow-md"
+                    >
+                        {isUserSubmitting ? <Loader2 className="w-5 h-5 mr-2 animate-spin" /> : <Send className="w-4 h-4 mr-2" />}
+                        추천 등록하기
+                    </button>
+                </form>
+            </div>
+        );
+    }
+    
+    return (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-gray-900 bg-opacity-70 backdrop-blur-sm">
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl max-h-[95vh] overflow-y-auto p-6 sm:p-8">
+                
+                <div className="flex justify-between items-start mb-6 border-b pb-4 border-gray-100">
+                    <h2 className="text-3xl font-extrabold" style={{ color: COLORS.primaryText }}>
+                        '{moodDisplay}' 감성을 위한 큐레이션
+                    </h2>
+                    <button 
+                        onClick={onClose} 
+                        className="text-gray-400 hover:text-gray-600 transition duration-150 p-2 rounded-full hover:bg-gray-100"
+                    >
+                        <X className="w-6 h-6" />
+                    </button>
+                </div>
+
+                {(isLoading || error || recommendations.length === 0) ? (
+                    <div className="text-center p-12">
+                        {isLoading && <p className="flex items-center justify-center text-xl text-gray-600"><Loader2 className="w-6 h-6 mr-3 animate-spin" /> 감성에 맞는 책을 고르는 중...</p>}
+                        {error && <p className="text-red-600 text-lg">⚠️ 오류: {error}</p>}
+                        {!isLoading && !error && recommendations.length === 0 && (
+                             <p className="text-gray-500 text-lg">추천 목록을 불러오는 데 문제가 발생했습니다.</p>
+                        )}
+                    </div>
+                ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                        {recommendations.map((book) => (
+                            book.type === 'user-input' ? (
+                                <UserSubmissionCard key={book.id} />
+                            ) : (
+                                <div
+                                    key={book.id}
+                                    onClick={() => onSelectBook(book)}
+                                    className="rounded-3xl shadow-xl transition duration-300 transform hover:-translate-y-1 cursor-pointer border border-gray-100 overflow-hidden h-64 flex flex-col justify-between p-5"
+                                    style={{ backgroundColor: COLORS.lightPink }} // 표지 대신 색상 블록
+                                >
+                                    <div>
+                                        <Book className="w-8 h-8 mb-3" style={{ color: COLORS.accentRose }} />
+                                        <h3 className="text-xl font-extrabold text-gray-800 line-clamp-3 mb-2" style={{ color: COLORS.primaryText }}>{book.title}</h3>
+                                        <p className="text-sm font-semibold text-gray-600 mb-3">{book.author}</p>
+                                    </div>
+                                    
+                                    <div className="flex justify-between items-center text-xs pt-2 border-t border-white/50">
+                                        <span 
+                                            className={`font-bold px-2 py-0.5 rounded-full`}
+                                            style={{ backgroundColor: book.type === 'gemini' ? COLORS.accentRose : COLORS.softOrange, color: 'white' }}
+                                        >
+                                            {book.type === 'gemini' ? 'AI 큐레이션' : '이용자 공유'}
+                                        </span>
+                                        <span className="flex items-center text-gray-500">
+                                            <BookOpen className="w-3 h-3 mr-1" /> 자세히
+                                        </span>
+                                    </div>
+                                </div>
+                            )
+                        ))}
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
+
+// === Main Component ===
+const App = () => {
+    // Firebase State
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [userName, setUserName] = useState('');
+    
+    // UI/App State
+    const [selectedMood, setSelectedMood] = useState(null); // 감정 선택 시 API 호출 트리거
+    const [recommendations, setRecommendations] = useState([]);
+    const [isLoading, setIsLoading] = useState(false);
+    const [error, setError] = useState(null);
+    
+    // Modal State
+    const [isRecommendationModalOpen, setIsRecommendationModalOpen] = useState(false);
+    const [selectedBook, setSelectedBook] = useState(null); // 상세/리뷰 모달을 위한 책
+    
+    // Review State
+    const [reviews, setReviews] = useState([]);
+
+    // User Submission State
+    const [userBookInput, setUserBookInput] = useState({ title: '', author: '' });
+    const [isUserSubmitting, setIsUserSubmitting] = useState(false);
+
+    // 1. Firebase 초기화 및 인증 설정
+    useEffect(() => {
+        const { db, auth } = initializeFirebase();
+        setDb(db);
+        setAuth(auth);
+        
+        const unsubscribe = onAuthStateChanged(auth, (user) => {
+            if (user) {
+                const currentUserId = user.uid;
+                setUserId(currentUserId);
+                setUserName(generateAnonName(currentUserId));
+            } else {
+                const fallbackUserId = `anon-${crypto.randomUUID().slice(0, 8)}`;
+                setUserId(fallbackUserId);
+                setUserName(generateAnonName(fallbackUserId));
+            }
+            setIsAuthReady(true);
+        });
+
+        return () => unsubscribe();
+    }, []);
+
+    // 2. LLM을 사용하여 책 추천 생성
+    const generateRecommendations = useCallback(async (mood) => {
+        if (!db || !isAuthReady || !mood) return;
+
+        setIsLoading(true);
+        setError(null);
+        setRecommendations([]);
+        setIsRecommendationModalOpen(true); // 추천 모달 열기
+
+        const systemPrompt = "You are a warm and insightful book curator. Based on the Korean emotion/mood provided, generate 3 specific, real-sounding book recommendations. The output must be a JSON array of 3 objects, each containing a book title (책 제목), author (저자), and a concise 3-sentence description (간단 소개) tailored to the mood. Ensure the descriptions are encouraging, cozy, and written in a gentle, warm Korean tone (몽글몽글).";
+        const userQuery = `${mood}에 어울리는 책 3권을 추천해줘.`;
+
+        const payload = {
+            contents: [{ parts: [{ text: userQuery }] }],
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            generationConfig: {
+                responseMimeType: "application/json",
+                responseSchema: {
+                    type: "ARRAY",
+                    items: {
+                        type: "OBJECT",
+                        properties: {
+                            "title": { "type": "STRING", description: "The title of the book in Korean." },
+                            "author": { "type": "STRING", description: "The author of the book in Korean." },
+                            // FIX: Added colon (:) after "type" in the description property
+                            "description": { "type": "STRING", description: "A cozy and concise 3-sentence description in Korean, tailored to the mood." }
+                        },
+                        required: ["title", "author", "description"]
+                    }
+                }
+            }
+        };
+
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${LLM_MODEL}:generateContent?key=${apiKey}`;
+
+        const maxRetries = 3;
+        for (let i = 0; i < maxRetries; i++) {
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+                const result = await response.json();
+                const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                
+                if (jsonText) {
+                    const generatedBooks = JSON.parse(jsonText);
+                    const formattedRecs = generatedBooks.map((book, index) => ({
+                        id: `gemini-${mood}-${index}`, 
+                        type: 'gemini',
+                        title: book.title,
+                        author: book.author,
+                        description: book.description,
+                        imageUrl: generateBookCoverUrl(book.title, book.author) // 이미지 URL은 상세 모달을 위해 유지
+                    }));
+                    
+                    const userRecSlot = { id: 'user-submit-placeholder', type: 'user-input', title: '직접 책 추천하기', author: '이용자님', description: '이용자님만의 특별한 책을 추천하고 공유해 보세요!' };
+                    setRecommendations([...formattedRecs, userRecSlot]);
+                    setIsLoading(false);
+                    return; 
+                }
+            } catch (e) {
+                console.error(`LLM Call Failed (Attempt ${i + 1}):`, e);
+                if (i < maxRetries - 1) {
+                    await new Promise(res => setTimeout(res, 1000 * Math.pow(2, i)));
+                } else {
+                    setError('책 추천 목록을 불러오는 데 실패했습니다.');
+                    setIsLoading(false);
+                }
+            }
+        }
+    }, [db, isAuthReady]);
+    
+    // 기분 선택 핸들러
+    const handleMoodSelect = (mood) => {
+        setSelectedMood(mood);
+        generateRecommendations(mood);
+    }
+
+    // 3. Firestore 리뷰 리스너
+    useEffect(() => {
+        if (!db || !selectedBook || !isAuthReady) return;
+
+        // 리뷰는 공개 데이터이므로, 모든 리뷰를 가져와 클라이언트에서 필터링
+        const q = query(
+            collection(db, REVIEWS_COLLECTION),
+        );
+
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const allReviews = snapshot.docs.map(doc => ({
+                id: doc.id,
+                ...doc.data(),
+                timestamp: doc.data().timestamp?.toDate() || new Date()
+            }));
+
+            // 클라이언트 측에서 필터링 및 최신 순 정렬
+            const filteredReviews = allReviews
+                .filter(review => review.bookId === selectedBook.id)
+                .sort((a, b) => b.timestamp - a.timestamp); 
+            
+            setReviews(filteredReviews);
+        }, (err) => {
+            console.error("Firestore reviews subscription failed:", err);
+        });
+
+        return () => unsubscribe();
+    }, [db, selectedBook, isAuthReady]);
+
+    // 4. 리뷰 작성 핸들러
+    const handleSubmitReview = async (reviewText) => {
+        if (!db || !selectedBook || !reviewText.trim() || !userId) return;
+
+        try {
+            await addDoc(collection(db, REVIEWS_COLLECTION), {
+                bookId: selectedBook.id,
+                title: selectedBook.title,
+                author: selectedBook.author,
+                userId: userId,
+                userName: userName,
+                reviewText: reviewText.trim(),
+                timestamp: serverTimestamp(),
+            });
+            return true;
+        } catch (e) {
+            console.error("Error adding review: ", e);
+            setError("리뷰 작성에 실패했습니다. 다시 시도해 주세요.");
+            return false;
+        }
+    };
+
+    // 5. 사용자 책 추천 제출 핸들러
+    const handleUserBookSubmit = async () => {
+        if (!userBookInput.title.trim() || !userBookInput.author.trim() || !db || !userId) {
+            setError("책 제목과 저자를 모두 입력해야 합니다.");
+            return;
+        }
+
+        setIsUserSubmitting(true);
+        setError(null);
+        
+        try {
+            const bookId = `user-${userBookInput.title.replace(/\s/g, '_')}-${userId.slice(0,4)}`;
+            
+            const userBookData = {
+                id: bookId,
+                type: 'user-submitted',
+                title: userBookInput.title,
+                author: userBookInput.author,
+                description: '이용자님의 소중한 추천 책입니다. 다른 분들의 리뷰를 기다려 보세요!',
+                imageUrl: generateBookCoverUrl(userBookInput.title, userBookInput.author),
+                submitterId: userId,
+            };
+            
+            // Placeholder를 사용자 추천 카드로 대체
+            const updatedRecommendations = recommendations.map(rec => 
+                rec.id === 'user-submit-placeholder' ? userBookData : rec
+            );
+            setRecommendations(updatedRecommendations);
+            
+            // 즉시 상세 보기 모드로 전환
+            setSelectedBook(userBookData);
+            
+            setUserBookInput({ title: '', author: '' }); 
+        } catch (e) {
+            console.error("Error submitting user book: ", e);
+            setError("사용자 추천 책 등록에 실패했습니다.");
+        } finally {
+            setIsUserSubmitting(false);
+        }
+    };
+    
+    // 추천 모달에서 책을 선택했을 때
+    const handleSelectBookFromModal = (book) => {
+        setSelectedBook(book);
+        // isRecommendationModalOpen은 유지, BookDetailModal이 위에 뜸
+    };
+    
+    // 상세 모달 닫기
+    const handleCloseDetail = () => {
+        setSelectedBook(null);
+        // 상세 모달을 닫고 추천 목록 모달로 돌아감
+    };
+    
+    // 추천 모달 닫기
+    const handleCloseRecommendation = () => {
+        setIsRecommendationModalOpen(false);
+        setSelectedMood(null);
+        setRecommendations([]);
+    };
+
+
+    return (
+        <div className="min-h-screen font-sans p-4 sm:p-8" style={{ backgroundColor: COLORS.bgCream }}>
+            <header className="text-center mb-10">
+                <h1 className="text-4xl sm:text-5xl font-extrabold mb-2" style={{ color: COLORS.primaryText }}>
+                    <Book className="inline-block w-8 h-8 sm:w-10 sm:h-10 mr-2" style={{ color: COLORS.accentRose }} />
+                    나의 감정 책방
+                </h1>
+                <p className="text-xl text-gray-600">오늘 당신의 마음이 원하는 이야기를 찾아보세요.</p>
+            </header>
+            
+            {/* 에러 메시지 */}
+            {error && (
+                <div className="mb-8 p-4 rounded-xl text-center shadow-md border-l-4 transition duration-300 bg-red-100 border-red-400 text-red-700">
+                    <p>⚠️ 오류: {error}</p>
+                </div>
+            )}
+
+            {/* 1. 기분 선택 섹션 (메인 화면) */}
+            <section className="mb-12 max-w-4xl mx-auto">
+                <h2 className="text-2xl font-bold text-gray-800 mb-4 text-center">나의 오늘의 감정은?</h2>
+                <div className="flex flex-wrap gap-3 justify-center p-4 bg-white rounded-3xl shadow-xl border border-gray-100">
+                    {MOODS.map(mood => (
+                        <button
+                            key={mood}
+                            onClick={() => handleMoodSelect(mood)}
+                            className={`
+                                px-6 py-3 text-base font-semibold rounded-full transition duration-200 whitespace-nowrap shadow-md
+                                hover:shadow-lg transform hover:scale-105
+                                ${selectedMood === mood ? 'text-white' : 'bg-gray-100'}
+                            `}
+                            style={{ 
+                                backgroundColor: selectedMood === mood ? COLORS.accentRose : COLORS.lightPink,
+                                color: selectedMood === mood ? 'white' : COLORS.primaryText,
+                                opacity: selectedMood === mood ? 1 : 0.95
+                            }}
+                            disabled={isLoading}
+                        >
+                            {mood}
+                        </button>
+                    ))}
+                </div>
+            </section>
+            
+            <footer className="mt-12 text-center text-xs text-gray-400">
+                {isAuthReady ? `현재 사용자 ID: ${userId}` : '인증 대기 중...'}
+            </footer>
+
+            {/* 2. 추천 도서 목록 모달 */}
+            {isRecommendationModalOpen && (
+                <RecommendationModal
+                    mood={selectedMood}
+                    recommendations={recommendations}
+                    isLoading={isLoading}
+                    error={error}
+                    onClose={handleCloseRecommendation}
+                    onSelectBook={handleSelectBookFromModal}
+                    onUserBookSubmit={handleUserBookSubmit}
+                    isUserSubmitting={isUserSubmitting}
+                    userBookInput={userBookInput}
+                    setUserBookInput={setUserBookInput}
+                    isAuthReady={isAuthReady}
+                />
+            )}
+
+            {/* 3. 상세 정보 및 리뷰 모달 */}
+            {selectedBook && (
+                <BookDetailModal
+                    book={selectedBook}
+                    reviews={reviews}
+                    userName={userName}
+                    onClose={handleCloseDetail}
+                    handleSubmitReview={handleSubmitReview}
+                    isAuthReady={isAuthReady}
+                    userId={userId}
+                />
+            )}
+        </div>
+    );
+}
+
+export default App;
